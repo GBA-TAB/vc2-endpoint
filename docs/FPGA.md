@@ -227,8 +227,9 @@ The per-picture values travel with the picture, so no register write has to be t
   side absorbs the false edge at the seam (checked bit-exact against the full decode, and on the card 2026-12-01).
 - **Which version to send:** rm_uhd (VERSION 0x00020000) takes the crop in a version-0 descriptor and rejects
   version 1 (sticky err_magic, needs a reset); hs8/hd2 reject any version but 0 the same way. Decoders that accept
-  version 1 announce it (W-713; the signal is agreed with pmod-b3). The host chooses by the card's VERSION/CAPS and
-  never sends version 1 to a decoder that doesn't announce it (`vc2_fpga_tx.version`).
+  version 1 set **VERSION bit 15** (agreed with pmod-b3 2026-12-01; VERSION bits 31:16 are the family, 1 = 1080p,
+  2 = 2160p halves; a new register isn't possible, the status block decodes only addr[4:2]). The host sends version
+  1 only when bit 15 is set, else version 0 (with the crop where the decoder has it): `vc2_fpga_desc_version()`.
 - **After the descriptor:** the slice bytes exactly as in the stream (from the first slice's prefix to the end of
   the picture), then zeros up to the next multiple of 16 bytes. The next descriptor follows directly.
 - **Fixed per sequence** (NEW_SEQ when one changes): width, height, chroma, bit depth, wavelet, depth, slices_x,

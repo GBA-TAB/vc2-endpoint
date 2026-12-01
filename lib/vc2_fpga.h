@@ -28,8 +28,8 @@ typedef struct {
     int halves;  // 1: a 3840x2160 picture (30 slice columns) goes as two 2048-wide half units with the crop, for a
                  // decoder whose widest picture (CAPS bits 15:0) is 2048. Its expected output: columns 0-1919, then
                  // 1920-3839 of the full picture (the overlap absorbs the false edge at the seam).
-    int version; // descriptor version of the half units: 0 for rm_uhd (VERSION 0x00020000, takes the crop in v0 and
-                 // rejects v1 with a sticky err_magic), 1 for decoders that accept v1 (W-713). Whole pictures: always 0.
+    int version; // descriptor version of the half units: vc2_fpga_desc_version(the card's VERSION register).
+                 // 0 for rm_uhd (0x00020000: takes the crop in v0, rejects v1 with a sticky err_magic). Whole pictures: 0.
 } vc2_fpga_tx;
 
 // Packs one access unit (as vc2_access_unit returns it) into a descriptor + slice bytes + padding at out.
@@ -40,6 +40,10 @@ typedef struct {
 size_t vc2_fpga_pack(vc2_fpga_tx *t, const uint8_t *au, size_t len, uint8_t *out, size_t cap, const char **why);
 // NULL if the hardware subset covers seq + pic, else the reason.
 const char *vc2_fpga_subset(const vc2_seq *s, const vc2_pic *p);
+
+// The card's VERSION register: bits 31:16 the family (1 = 1080p, 2 = 2160p halves), bit 15 = "accepts H2C
+// descriptor v1" (agreed with pmod-b3 2026-12-01; 0 on every RM so far). The version the host may send: 1 or 0.
+static inline int vc2_fpga_desc_version(uint32_t card_version) { return card_version >> 15 & 1; }
 
 void vc2_fpga_desc_write(uint8_t *out, const vc2_fpga_desc *d);
 int vc2_fpga_desc_read(const uint8_t *in, size_t len, vc2_fpga_desc *d); // 0, or -1 if not a version-0/1 descriptor
