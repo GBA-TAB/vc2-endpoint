@@ -134,7 +134,7 @@ static int m_recv(vc2x *x, void *buf, size_t len)
     while (len) {
         while (!m->head && !m->lost && gen == m->gen) pthread_cond_wait(&m->cv, &m->mu);
         if (gen != m->gen) { pthread_mutex_unlock(&m->mu); errno = ECANCELED; return -1; }
-        if (!m->head) { pthread_mutex_unlock(&m->mu); errno = EIO; return -1; } // stopped, nothing left (SLVERR)
+        if (!m->head) { m->flags |= VC2X_C2H_DUMPED; pthread_mutex_unlock(&m->mu); errno = EIO; return -1; } // stopped, nothing left (rm_uhd3: dumped read + EIO)
         pic *p = m->head;
         if (len % p->pair) { pthread_mutex_unlock(&m->mu); errno = EINVAL; return -1; }
         size_t n = p->len - p->pos < len ? p->len - p->pos : len;

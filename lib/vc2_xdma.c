@@ -16,7 +16,13 @@ enum { R_ID = 0x00, R_VERSION = 0x04, R_FLAGS = 0x08, R_PICCOUNT = 0x0C, R_LINES
 
 typedef struct {
     int h2c, c2h, user;
+    int fail_fast; // the card ends C2H reads on a stopped decoder at once and sets VC2X_C2H_DUMPED
 } hw;
+
+// fail-fast C2H (pmod-b3, rm_uhd3): family 2 (bits 31:16), revision (bits 14:0) 2 or later. Older RMs leave the
+// read to the xdma driver's 10 s timeout (libxdma loses an SLVERR on a transfer's first descriptor); bit 6 is not
+// read there.
+static int c2h_fail_fast(uint32_t version) { return (version >> 16) == 2 && (version & 0x7fff) >= 2; }
 
 static int rd32(int fd, uint32_t off, uint32_t *v)
 {
@@ -79,7 +85,7 @@ static int hw_reset(vc2x *x)
     for (;;) {
         uint32_t f;
         if (rd32(h->user, R_FLAGS, &f)) return -1;
-        if ((f & VC2X_IDLE) && !(f & VC2X_ERRORS)) return 0;
+        if ((f & VC2X_IDLE) && !(f & (VC2X_ERRORS | VC2X_C2H_DUMPED))) return 0;
         clock_gettime(CLOCK_MONOTONIC, &t);
         if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) > 1000000000L) { errno = ETIMEDOUT; return -1; }
         usleep(1000);
@@ -94,7 +100,15 @@ static int hw_send(vc2x *x, const void *buf, size_t len)
 
 static int hw_recv(vc2x *x, void *buf, size_t len)
 {
-    return xfer(((hw *)x->priv)->c2h, buf, len, VC2X_C2H_BASE, 0);
+    hw *h = x->priv;
+    if (xfer(h->c2h, buf, len, VC2X_C2H_BASE, 0)) return -1;
+    if (h->fail_fast) {
+        // the zeros of a dumped read come back as a normal transfer: only the sticky flag tells them apart
+        uint32_t f;
+        if (rd32(h->user, R_FLAGS, &f)) return -1;
+        if (f & VC2X_C2H_DUMPED) { errno = EIO; return -1; }
+    }
+    return 0;
 }
 
 static void hw_close(vc2x *x)
@@ -142,6 +156,8 @@ vc2x *vc2x_open(const char *dev)
         errno = e;
         return NULL;
     }
+    uint32_t v;
+    if (rd32(h->user, R_VERSION, &v) == 0) h->fail_fast = c2h_fail_fast(v);
     return x;
 }
 

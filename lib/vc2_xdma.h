@@ -34,6 +34,8 @@ extern "C" {
 #define VC2X_ERR_OVERRUN  (1u << 3)     // the slices ran past the descriptor's slice bytes
 #define VC2X_ERR_GEOM     (1u << 4)     // slices larger than the card's buffers (the picture is wrong)
 #define VC2X_SATURATED    (1u << 5)     // a value saturated (sticky until reset): outside the proven bounds
+#define VC2X_C2H_DUMPED   (1u << 6)     // a C2H read found the decoder stopped and got zeros (sticky until reset;
+                                        // rm_uhd3 0x00028002 and later: the read ends at once, vc2x_recv returns EIO)
 #define VC2X_ERRORS       (VC2X_ERR_MAGIC | VC2X_ERR_FORMAT | VC2X_ERR_OVERRUN | VC2X_ERR_GEOM)
 
 struct vc2x_status {
