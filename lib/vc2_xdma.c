@@ -16,13 +16,7 @@ enum { R_ID = 0x00, R_VERSION = 0x04, R_FLAGS = 0x08, R_PICCOUNT = 0x0C, R_LINES
 
 typedef struct {
     int h2c, c2h, user;
-    int fail_fast; // the card ends C2H reads on a stopped decoder at once and sets VC2X_C2H_DUMPED
 } hw;
-
-// fail-fast C2H (pmod-b3, rm_uhd3): family 2 (bits 31:16), revision (bits 14:0) 2 or later. Older RMs leave the
-// read to the xdma driver's 10 s timeout (libxdma loses an SLVERR on a transfer's first descriptor); bit 6 is not
-// read there.
-static int c2h_fail_fast(uint32_t version) { return (version >> 16) == 2 && (version & 0x7fff) >= 2; }
 
 static int rd32(int fd, uint32_t off, uint32_t *v)
 {
@@ -102,12 +96,12 @@ static int hw_recv(vc2x *x, void *buf, size_t len)
 {
     hw *h = x->priv;
     if (xfer(h->c2h, buf, len, VC2X_C2H_BASE, 0)) return -1;
-    if (h->fail_fast) {
-        // the zeros of a dumped read come back as a normal transfer: only the sticky flag tells them apart
-        uint32_t f;
-        if (rd32(h->user, R_FLAGS, &f)) return -1;
-        if (f & VC2X_C2H_DUMPED) { errno = EIO; return -1; }
-    }
+    // fail-fast C2H (pmod-b3, rm_uhd3 and later): a read on a stopped decoder ends at once with zeros, which come
+    // back as a normal transfer; only the sticky flag tells them apart. Older RMs read bit 6 as 0 (their reads wait
+    // for the xdma driver's 10 s timeout instead: libxdma loses an SLVERR on a transfer's first descriptor).
+    uint32_t f;
+    if (rd32(h->user, R_FLAGS, &f)) return -1;
+    if (f & VC2X_C2H_DUMPED) { errno = EIO; return -1; }
     return 0;
 }
 
@@ -156,8 +150,6 @@ vc2x *vc2x_open(const char *dev)
         errno = e;
         return NULL;
     }
-    uint32_t v;
-    if (rd32(h->user, R_VERSION, &v) == 0) h->fail_fast = c2h_fail_fast(v);
     return x;
 }
 
