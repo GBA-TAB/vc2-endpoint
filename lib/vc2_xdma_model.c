@@ -53,6 +53,9 @@ static const char *subset(const vc2_fpga_desc *d)
     vc2_pic p = { .wavelet = d->wavelet, .depth = d->depth, .slices_x = d->slices_x, .slices_y = d->slices_y,
                   .prefix_bytes = d->prefix_bytes, .size_scaler = d->size_scaler };
     if (d->slices_x < 1 || d->slices_y < 1 || d->depth < 1 || d->depth > 5) return "bad geometry";
+    if (d->out_width && d->width == 2048 && d->height == 2160 && d->slices_x == VC2_FPGA_HALF_SLICES) {
+        s.width = 3840; p.slices_x = 30; // a 2160p half unit: the subset is the full picture's
+    }
     return vc2_fpga_subset(&s, &p);
 }
 
@@ -72,15 +75,26 @@ static size_t one(model *m, uint32_t gen)
         if (!(m->au = calloc(1, m->au_cap + VC2_INPUT_PADDING))) { m->au_cap = 0; return 0; }
     }
     size_t n = vc2_fpga_model_au(m->in, total, m->au, m->au_cap);
-    size_t line = vc2x_line_bytes(d.width), size = vc2x_picture_bytes(d.width, d.height);
+    // a crop (descriptor v1 / 2160p halves): the card outputs only columns crop_x0 .. crop_x0 + out_width - 1
+    int crop = d.out_width > 0 && d.out_width < d.width;
+    int ow = crop ? d.out_width : d.width;
+    size_t line = vc2x_line_bytes(d.width), oline = vc2x_line_bytes(ow), size = vc2x_picture_bytes(ow, d.height);
     pic *p = calloc(1, sizeof *p);
+    uint8_t *full = 0;
     if (p) p->data = malloc(size);
-    if (!n || !p || !p->data) { if (p) free(p->data); free(p); m->lost = 1; m->flags |= VC2X_ERR_OVERRUN; return m->in_len; }
+    if (p && crop) full = malloc(vc2x_picture_bytes(d.width, d.height));
+    if (!n || !p || !p->data || (crop && !full)) { if (p) free(p->data); free(p); free(full); m->lost = 1; m->flags |= VC2X_ERR_OVERRUN; return m->in_len; }
     // decode without the lock, so that vc2x_recv and vc2x_status go on meanwhile
     pthread_mutex_unlock(&m->mu);
-    vc2_dec_set_nv20(m->dec, p->data, p->data + line, 2 * line);
+    uint8_t *dst = crop ? full : p->data;
+    vc2_dec_set_nv20(m->dec, dst, dst + line, 2 * line);
     vc2_frame f;
     int bad = vc2_dec_decode(m->dec, m->au, n, &f);
+    if (!bad && crop) { // crop_x0 and out_width are multiples of 64 samples: whole bytes in both planes
+        size_t x0 = vc2x_line_bytes(d.crop_x0);
+        for (int r = 0; r < 2 * d.height; r++) memcpy(p->data + (size_t)r * oline, full + (size_t)r * line + x0, oline);
+    }
+    free(full);
     pthread_mutex_lock(&m->mu);
     if (bad || gen != m->gen) { // decoder error, or a reset meanwhile
         free(p->data); free(p);
@@ -88,7 +102,7 @@ static size_t one(model *m, uint32_t gen)
         m->lost = 1; m->flags |= VC2X_ERR_OVERRUN;
         return m->in_len;
     }
-    p->len = size; p->pair = 2 * line; p->count = d.au_index;
+    p->len = size; p->pair = 2 * oline; p->count = d.au_index;
     if (m->tail) m->tail->next = p; else m->head = p;
     m->tail = p;
     m->queued++;
