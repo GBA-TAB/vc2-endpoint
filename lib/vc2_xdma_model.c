@@ -27,6 +27,8 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef struct pic { struct pic *next; uint8_t *data; size_t len, pos, pair; uint32_t count; } pic;
 
@@ -39,6 +41,9 @@ typedef struct {
     pic *head, *tail;
     int queued, queue, lost;
     uint32_t flags, pictures_done, last_count, gen;
+    // pre-mapped receive buffers (vc2x_map / vc2x_map_dmabuf): the model only remembers where they are;
+    // a dma-buf is mmap()ed here (the card's driver would map it for DMA instead)
+    struct { uint8_t *p; size_t len; void *mapped; size_t mapped_len; int fd; } slot[VC2X_MAX_SLOTS];
 } model;
 
 static int geom_ok(const vc2_fpga_desc *d)
@@ -196,9 +201,59 @@ static int m_reset(vc2x *x)
     return 0;
 }
 
+static int slot_new(model *m)
+{
+    for (int i = 0; i < VC2X_MAX_SLOTS; i++) if (!m->slot[i].p) return i;
+    errno = ENOSPC; return -1;
+}
+static int m_map(vc2x *x, void *buf, size_t len)
+{
+    model *m = x->priv;
+    if (!buf || !len) { errno = EINVAL; return -1; }
+    int i = slot_new(m); if (i < 0) return -1;
+    m->slot[i].p = buf; m->slot[i].len = len; m->slot[i].mapped = 0; m->slot[i].fd = -1;
+    return i;
+}
+static int m_map_dmabuf(vc2x *x, int fd, size_t off, size_t len)
+{
+    model *m = x->priv;
+    if (fd < 0 || !len) { errno = EINVAL; return -1; }
+    int i = slot_new(m); if (i < 0) return -1;
+    off_t end = lseek(fd, 0, SEEK_END);                  // a dma-buf reports its size this way
+    if (end > 0 && off + len > (size_t)end) { errno = EINVAL; return -1; }
+    int d = dup(fd); if (d < 0) return -1;
+    void *p = mmap(0, off + len, PROT_READ | PROT_WRITE, MAP_SHARED, d, 0);
+    if (p == MAP_FAILED) { int e = errno; close(d); errno = e; return -1; }
+    m->slot[i].mapped = p; m->slot[i].mapped_len = off + len; m->slot[i].fd = d;
+    m->slot[i].p = (uint8_t *)p + off; m->slot[i].len = len;
+    return i;
+}
+static int m_recv_slot(vc2x *x, int i, size_t off, size_t len)
+{
+    model *m = x->priv;
+    if (i < 0 || i >= VC2X_MAX_SLOTS || !m->slot[i].p) { errno = EBADF; return -1; }
+    if (!len) { off = 0; len = m->slot[i].len; }
+    if (off > m->slot[i].len || len > m->slot[i].len - off) { errno = EINVAL; return -1; }
+    return m_recv(x, m->slot[i].p + off, len);
+}
+static int m_sync_cpu(vc2x *x, int i)
+{
+    model *m = x->priv;
+    if (i < 0 || i >= VC2X_MAX_SLOTS || !m->slot[i].p) { errno = EBADF; return -1; }
+    return 0;                                            // the model wrote with the CPU
+}
+static void m_unmap(vc2x *x, int i)
+{
+    model *m = x->priv;
+    if (i < 0 || i >= VC2X_MAX_SLOTS || !m->slot[i].p) return;
+    if (m->slot[i].mapped) { munmap(m->slot[i].mapped, m->slot[i].mapped_len); close(m->slot[i].fd); }
+    memset(&m->slot[i], 0, sizeof m->slot[i]);
+}
+
 static void m_close(vc2x *x)
 {
     model *m = x->priv;
+    for (int i = 0; i < VC2X_MAX_SLOTS; i++) m_unmap(x, i);
     m_reset(x);
     vc2_dec_free(m->dec);
     free(m->in); free(m->au);
@@ -206,7 +261,8 @@ static void m_close(vc2x *x)
     free(m); free(x);
 }
 
-static const struct vc2x_ops model_ops = { m_check, m_reset, m_send, m_recv, m_status, m_close };
+static const struct vc2x_ops model_ops = { m_check, m_reset, m_send, m_recv, m_status, m_close,
+                                            m_map, m_map_dmabuf, m_recv_slot, m_sync_cpu, m_unmap };
 
 vc2x *vc2x_model_open(const char *arg)
 {
