@@ -3,7 +3,10 @@
 // to the screen. Needs DRM master (desktop stopped).
 //
 //   vc2play [--frames N] [--threads N] [--cpus a,b,..] [--conn id --crtc id] [--plane id] [--gpu cl|vk] [--gpu-cpus a,b,..] file.vc2
-//   vc2play --fpga DEV [--recv-cpu C] [--send-cpu C] [--reads N] [--v0|--v1] [--bounce] [--frames N] [--conn/--crtc/--plane] file.vc2
+//   vc2play --fpga DEV [--recv-cpu C] [--send-cpu C] [--reads N] [--v0|--v1] [--bounce] [--no-premap] [--frames N] [--conn/--crtc/--plane] file.vc2
+// Pre-map (default): each scanout buffer is exported as a dma-buf and mapped for DMA once (vc2x_map_dmabuf, pmod-b3's
+// patched xdma driver), each read is then one ioctl (2160p 54.8 instead of 50.1 pictures/s); a stock driver answers
+// ENOTSUP and vc2play falls back to the bounce buffer; --no-premap: read() as before.
 // --fpga: the decoder card (/dev/xdma0) or its model (model:...) decodes; vc2play packs the stream (2160p as two column
 // halves, each 1920 wide) and reads the card's interleaved NV20 output (C2H) straight into the scanout buffers: one
 // read per half picture (--reads N: N reads per half), one C2H read at a time (the C2H window is one ordered byte
@@ -41,7 +44,7 @@
 #define FPS 50
 #define NBUF 3
 
-struct buf { uint32_t handle, pitch, fb; uint8_t *map; uint64_t size; int dmabuf; };
+struct buf { uint32_t handle, pitch, fb; uint8_t *map; uint64_t size; int dmabuf, slot; }; // slot: vc2x pre-map slot, or -1
 struct fbuf { struct buf part[2]; };
 static volatile int stop;
 static void on_sig(int s) { (void)s; stop = 1; }
@@ -86,6 +89,7 @@ typedef struct {
     vc2x *x;
     unit *u; int nu, frames, send_cpu, recv_cpu, parts, reads, err_send, err_recv;
     struct fbuf *b; size_t part_bytes; uint8_t *bounce;
+    int premap;                  // receive through the buffers' vc2x slots (mapped once) instead of vc2x_recv
     pthread_mutex_t mu; pthread_cond_t cv;
     int filled, onscreen, recv_done;
     double recv_sum, recv_max;
@@ -113,8 +117,12 @@ static void *card_recv(void *arg)
         double t0 = now();
         for (int k = 0; k < c->parts && !c->err_recv; k++) {
             uint8_t *dst = c->b[j % NBUF].part[k].map;
-            for (int r = 0; r < c->reads; r++)
-                if (vc2x_recv(c->x, (c->bounce ? c->bounce : dst) + r * piece, piece)) { c->err_recv = errno; break; }
+            int slot = c->premap && !c->bounce ? c->b[j % NBUF].part[k].slot : -1;
+            for (int r = 0; r < c->reads; r++) {
+                int e = slot >= 0 ? (c->reads == 1 ? vc2x_recv_slot(c->x, slot) : vc2x_recv_slot_range(c->x, slot, r * piece, piece))
+                                  : vc2x_recv(c->x, (c->bounce ? c->bounce : dst) + r * piece, piece);
+                if (e) { c->err_recv = errno; break; }
+            }
             if (c->bounce && !c->err_recv) memcpy(dst, c->bounce, c->part_bytes);
         }
         if (c->err_recv) break;
@@ -132,6 +140,28 @@ static void *card_recv(void *arg)
     return 0;
 }
 
+// Pre-map the ring's buffers once (pmod-b3's patched xdma driver: no pin/map per read). dmabuf: the DRM fd to export
+// dumb buffers from, or -1 for memory buffers. Returns 1 when every buffer has a slot, 0 to receive as before; on a
+// stock driver (ENOTSUP for a dma-buf) *bounce is set, since read() can't pin a dumb buffer's mapping (EFAULT).
+static int premap_ring(card *c, struct fbuf *fb, int drm, int *bounce)
+{
+    for (int i = 0; i < NBUF; i++)
+        for (int k = 0; k < c->parts; k++) {
+            struct buf *p = &fb[i].part[k];
+            p->slot = -1;
+            if (drm >= 0 && drmPrimeHandleToFD(drm, p->handle, DRM_CLOEXEC | DRM_RDWR, &p->dmabuf)) { perror("prime export"); return 0; }
+            p->slot = drm >= 0 ? vc2x_map_dmabuf(c->x, p->dmabuf, 0, c->part_bytes) : vc2x_map(c->x, p->map, c->part_bytes);
+            if (p->slot < 0) {
+                int e = errno;
+                if (drm >= 0 && e == ENOTSUP) { *bounce = 1; printf("pre-map: stock xdma driver, using a bounce buffer\n"); }
+                else if (e != ENOSYS) printf("pre-map failed (%s), receiving with read()\n", strerror(e));
+                for (int a = 0; a <= i; a++) for (int b = 0; b < c->parts; b++) if (fb[a].part[b].slot >= 0) { vc2x_unmap(c->x, fb[a].part[b].slot); fb[a].part[b].slot = -1; }
+                return 0;
+            }
+        }
+    return 1;
+}
+
 // --headless: the card path without a screen: the same threads and buffer ring into memory, a 50 Hz timer instead of
 // the flips; --check compares the pictures of the first pass with the CPU decoder (column halves against the full picture).
 static int run_headless(card *c, int HW, int H, int frames, int check, const uint8_t *clip, const size_t *off, const size_t *len)
@@ -141,6 +171,8 @@ static int run_headless(card *c, int HW, int H, int frames, int check, const uin
         for (int k = 0; k < c->parts; k++)
             if (posix_memalign((void **)&fb[i].part[k].map, 4096, c->part_bytes)) return 1;
     c->b = fb;
+    if (c->premap) { int b = 0; c->premap = premap_ring(c, fb, -1, &b); }
+    printf("headless: receive %s\n", c->premap ? "through pre-mapped slots" : c->bounce ? "into a bounce buffer" : "with read()");
     vc2_dec *d = check ? vc2_dec_new(2, 0) : 0;
     const size_t line = vc2x_line_bytes(HW), fline = vc2x_line_bytes(HW * c->parts);
     uint8_t *ref = check ? malloc(vc2x_picture_bytes(HW * c->parts, H)) : 0;
@@ -207,7 +239,7 @@ int main(int argc, char **argv)
     int frames = 3000, threads = 3, cpus[64] = { 4, 5, 6 }, ncpu = 3, gpu = VC2_GPU_OFF, gcpus[64], ngcpu = 0;
     uint32_t conn_id = 224, crtc_id = 93, plane_id = 0;
     const char *in = 0, *fpga = 0;
-    int recv_cpu = 4, send_cpu = 5, reads = 1, desc_v = -1, bounce = 0, headless = 0, check = 0;
+    int recv_cpu = 4, send_cpu = 5, reads = 1, desc_v = -1, bounce = 0, no_premap = 0, headless = 0, check = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
         if (!strcmp(a, "--frames")) { frames = atoi(v); i++; }
@@ -219,6 +251,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--v0")) desc_v = 0;
         else if (!strcmp(a, "--v1")) desc_v = 1;
         else if (!strcmp(a, "--bounce")) bounce = 1;
+        else if (!strcmp(a, "--no-premap")) no_premap = 1;
         else if (!strcmp(a, "--headless")) headless = 1;
         else if (!strcmp(a, "--check")) check = 1;
         else if (!strcmp(a, "--conn")) { conn_id = atoi(v); i++; }
@@ -238,7 +271,7 @@ int main(int argc, char **argv)
         } else in = a;
     }
     if (!in || reads < 1) { fprintf(stderr, "usage: vc2play [--frames N] [--threads N] [--cpus list] [--conn id --crtc id] [--plane id] file.vc2\n"
-                                         "       vc2play --fpga DEV [--recv-cpu C] [--send-cpu C] [--reads N] [--v0|--v1] [--bounce] ... file.vc2\n"); return 2; }
+                                         "       vc2play --fpga DEV [--recv-cpu C] [--send-cpu C] [--reads N] [--v0|--v1] [--bounce] [--no-premap] ... file.vc2\n"); return 2; }
     if (threads > ncpu) threads = ncpu;
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
 
@@ -285,7 +318,7 @@ int main(int argc, char **argv)
         if (H % reads) { fprintf(stderr, "--reads must divide the height %d\n", H); return 2; }
         if (vc2x_reset(x)) { fprintf(stderr, "%s: reset failed (%s)\n", fpga, strerror(errno)); return 1; }
         cd = (card){ .x = x, .u = u, .nu = nu, .frames = frames, .send_cpu = send_cpu, .recv_cpu = recv_cpu, .parts = parts,
-                     .reads = reads, .part_bytes = vc2x_picture_bytes(HW, H), .onscreen = -1 };
+                     .reads = reads, .part_bytes = vc2x_picture_bytes(HW, H), .onscreen = -1, .premap = !bounce && !no_premap };
         pthread_mutex_init(&cd.mu, 0); pthread_cond_init(&cd.cv, 0);
         if (bounce && posix_memalign((void **)&cd.bounce, 4096, cd.part_bytes)) return 1;
         printf("card %s: version %08x, descriptor v%d, %d units, output %d x %dx%d NV20 (interleaved), %zu bytes per read\n", fpga,
@@ -372,6 +405,12 @@ int main(int argc, char **argv)
                mode.hdisplay, mode.vdisplay, mode.vrefresh, planes[0], parts == 2 ? " + " : "", planes[1], dw, dh, dx, dy, recv_cpu,
                send_cpu, bounce ? "bounce buffer" : "straight into the scanout buffers");
         cd.b = fb;
+        if (cd.premap) {
+            int b = 0; cd.premap = premap_ring(&cd, fb, fd, &b);
+            if (b && !cd.bounce && posix_memalign((void **)&cd.bounce, 4096, cd.part_bytes)) return 1;
+            if (b) bounce = 1;
+        }
+        printf("receive: %s\n", cd.premap ? "pre-mapped dma-bufs (one ioctl per read)" : cd.bounce ? "bounce buffer + copy" : "read() into the scanout buffers");
         pthread_t ts, tr;
         double t_begin = now(), c_begin = cpu(), tprev = 0;
         pthread_create(&tr, 0, card_recv, &cd);

@@ -71,6 +71,27 @@ int vc2x_recv(vc2x *x, void *buf, size_t len);
 // The status block. 0 or -1/errno.
 int vc2x_status(vc2x *x, struct vc2x_status *s);
 
+// --- pre-mapped receive buffers (the patched xdma driver, card repo host/xdma-premap) -----------------------------
+// A buffer is mapped for DMA once; each receive into it then costs no pin/map/cache work (2160p: 54.8 instead of
+// 50.1 pictures/s on the RK3588). A slot stays valid until vc2x_unmap() or vc2x_close(); vc2x_reset() keeps it.
+// At most VC2X_MAX_SLOTS slots per vc2x. The driver has 32 mappings in all: one per slot, plus one per distinct
+// (off, len) range received with vc2x_recv_slot_range() (made on first use, then reused).
+#define VC2X_MAX_SLOTS 16
+
+// User memory. On a stock driver it still works (vc2x_recv_slot then uses read()). Returns the slot or -1/errno.
+int vc2x_map(vc2x *x, void *buf, size_t len);
+// A dma-buf, e.g. a DRM dumb buffer exported with drmPrimeHandleToFD (its mmap can't be pinned by read(): EFAULT).
+// [off, off + len) of the buffer. The fd is dup()ed. On a stock driver: -1, errno ENOTSUP (use a bounce buffer).
+int vc2x_map_dmabuf(vc2x *x, int dmabuf_fd, size_t off, size_t len);
+// C2H into the whole slot (len as given at the map), or into [off, off + len) of it; the same rules and the same
+// FLAGS check (EIO on VC2X_C2H_DUMPED) as vc2x_recv(). 0 or -1/errno.
+int vc2x_recv_slot(vc2x *x, int slot);
+int vc2x_recv_slot_range(vc2x *x, int slot, size_t off, size_t len);
+// Before the CPU reads what a receive put in the slot (not needed when only the display reads it). 0 or -1/errno.
+int vc2x_sync_cpu(vc2x *x, int slot);
+// Releases the slot (and its ranges).
+void vc2x_unmap(vc2x *x, int slot);
+
 // Sizes of the output: one line of one plane (width x 10 / 8), and a whole picture (2 planes x height lines).
 static inline size_t vc2x_line_bytes(unsigned width) { return (size_t)width * 10 / 8; }
 static inline size_t vc2x_picture_bytes(unsigned width, unsigned height) { return 2 * vc2x_line_bytes(width) * height; }
@@ -83,6 +104,12 @@ struct vc2x_ops {
     int (*recv)(vc2x *x, void *buf, size_t len);
     int (*status)(vc2x *x, struct vc2x_status *s);
     void (*close)(vc2x *x);
+    // pre-mapped buffers (NULL: ENOSYS)
+    int (*map)(vc2x *x, void *buf, size_t len);
+    int (*map_dmabuf)(vc2x *x, int dmabuf_fd, size_t off, size_t len);
+    int (*recv_slot)(vc2x *x, int slot, size_t off, size_t len);    // len 0: the whole slot
+    int (*sync_cpu)(vc2x *x, int slot);
+    void (*unmap)(vc2x *x, int slot);
 };
 struct vc2x {
     const struct vc2x_ops *ops;
