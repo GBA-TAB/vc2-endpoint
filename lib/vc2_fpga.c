@@ -2,6 +2,7 @@
 // section 9), and a card model that rebuilds a stream from a descriptor to prove nothing is missing.
 #include "vc2_fpga.h"
 #include "vc2_priv.h"
+#include <stdlib.h>
 #include <string.h>
 
 static void w16(uint8_t *p, unsigned v) { p[0] = v; p[1] = v >> 8; }
@@ -13,7 +14,7 @@ void vc2_fpga_desc_write(uint8_t *o, const vc2_fpga_desc *d)
 {
     memset(o, 0, VC2_FPGA_DESC_LEN);
     memcpy(o, "VC2D", 4);
-    o[4] = 0;                       // version
+    o[4] = d->version;              // 0, or 1 with the crop
     o[5] = VC2_FPGA_DESC_LEN / 16;  // descriptor length in 16-byte units
     w16(o + 6, d->flags);
     w32(o + 8, d->picture_number);
@@ -24,11 +25,12 @@ void vc2_fpga_desc_write(uint8_t *o, const vc2_fpga_desc *d)
     w16(o + 28, d->prefix_bytes); w16(o + 30, d->size_scaler);
     memcpy(o + 32, d->qm, 16);
     w32(o + 48, d->seq_count); w32(o + 52, d->au_index);
+    if (d->out_width) { w16(o + 56, d->crop_x0); w16(o + 58, d->out_width); }
 }
 
 int vc2_fpga_desc_read(const uint8_t *o, size_t len, vc2_fpga_desc *d)
 {
-    if (len < VC2_FPGA_DESC_LEN || memcmp(o, "VC2D", 4) || o[4] != 0 || o[5] != VC2_FPGA_DESC_LEN / 16) return -1;
+    if (len < VC2_FPGA_DESC_LEN || memcmp(o, "VC2D", 4) || o[4] > 1 || o[5] != VC2_FPGA_DESC_LEN / 16) return -1;
     memset(d, 0, sizeof *d);
     d->flags = r16(o + 6);
     d->picture_number = r32(o + 8); d->slice_bytes = r32(o + 12);
@@ -38,6 +40,7 @@ int vc2_fpga_desc_read(const uint8_t *o, size_t len, vc2_fpga_desc *d)
     d->prefix_bytes = r16(o + 28); d->size_scaler = r16(o + 30);
     memcpy(d->qm, o + 32, 16);
     d->seq_count = r32(o + 48); d->au_index = r32(o + 52);
+    d->version = o[4]; d->crop_x0 = r16(o + 56); d->out_width = r16(o + 58);
     return 0;
 }
 
@@ -102,7 +105,9 @@ size_t vc2_fpga_pack(vc2_fpga_tx *t, const uint8_t *au, size_t len, uint8_t *out
                 }
             }
             size_t sb = plen - p.slices_offset, total = (VC2_FPGA_DESC_LEN + sb + VC2_FPGA_ALIGN - 1) & ~(size_t)(VC2_FPGA_ALIGN - 1);
-            if (total > cap || sb > 0xffffffffu) { *why = "output buffer too small"; return 0; }
+            int halves = t->halves && t->seq.width == 3840;
+            if (halves && p.slices_x != 30) { *why = "2160p halves need 30 slice columns"; return 0; }
+            if (!halves && (total > cap || sb > 0xffffffffu)) { *why = "output buffer too small"; return 0; }
             if (t->have_pic && fixed_changed(&p, &t->last)) t->new_seq = 1;
             vc2_fpga_desc d = { .picture_number = p.picture_number, .slice_bytes = (uint32_t)sb,
                                 .seq_count = t->seq_count + t->new_seq, .au_index = t->au_index++,
@@ -113,9 +118,58 @@ size_t vc2_fpga_pack(vc2_fpga_tx *t, const uint8_t *au, size_t len, uint8_t *out
             int k = 0;
             for (int l = 0; l <= p.depth; l++)
                 for (int o = l ? 1 : 0; o < (l ? 4 : 1); o++) d.qm[k++] = p.qm[l][o];
-            vc2_fpga_desc_write(out, &d);
-            memcpy(out + VC2_FPGA_DESC_LEN, pl + p.slices_offset, sb);
-            memset(out + VC2_FPGA_DESC_LEN + sb, 0, total - VC2_FPGA_DESC_LEN - sb);
+            if (halves) {
+                // the slices' boundaries ([sy][sx] raster), then per half the slice columns x0..x0+15 of every row
+                long nx = p.slices_x, ny = p.slices_y;
+                size_t *at = malloc(sizeof *at * (size_t)(nx * ny + 1));
+                if (!at) { *why = "out of memory"; return 0; }
+                const uint8_t *s0 = pl + p.slices_offset, *sp = s0;
+                for (long k = 0; k < nx * ny; k++) {
+                    at[k] = (size_t)(sp - s0);
+                    sp += p.prefix_bytes + 1;
+                    for (int c = 0; c < 3; c++) { size_t l = (size_t)*sp++ * p.size_scaler; sp += l; }
+                }
+                at[nx * ny] = (size_t)(sp - s0);
+                // the halves overlap by two slice columns, so they're larger than the picture: size them first
+                size_t need = 0;
+                for (int h = 0; h < 2; h++) {
+                    long x0 = h ? nx - VC2_FPGA_HALF_SLICES : 0;
+                    size_t n = 0;
+                    for (long y = 0; y < ny; y++) n += at[y * nx + x0 + VC2_FPGA_HALF_SLICES] - at[y * nx + x0];
+                    if (n > 0xffffffffu) { free(at); *why = "output buffer too small"; return 0; }
+                    need += (VC2_FPGA_DESC_LEN + n + VC2_FPGA_ALIGN - 1) & ~(size_t)(VC2_FPGA_ALIGN - 1);
+                }
+                if (need > cap) { free(at); *why = "output buffer too small"; return 0; }
+                size_t o = 0;
+                int sw = t->seq.width / (int)nx; // luma samples per slice column (128)
+                for (int h = 0; h < 2; h++) {
+                    long x0 = h ? nx - VC2_FPGA_HALF_SLICES : 0;
+                    vc2_fpga_desc u = d;
+                    u.width = VC2_FPGA_HALF_SLICES * sw; u.slices_x = VC2_FPGA_HALF_SLICES;
+                    u.au_index = h ? t->au_index++ : d.au_index;
+                    if (h) u.flags &= ~VC2_FPGA_NEW_SEQ;       // NEW_SEQ only on the first half
+                    u.version = t->version;
+                    u.out_width = t->seq.width / 2;           // 1920
+                    u.crop_x0 = h ? (int)(t->seq.width / 2 - x0 * sw) : 0; // 0 / 128
+                    size_t n = 0;
+                    for (long y = 0; y < ny; y++) {
+                        size_t a = at[y * nx + x0], b = at[y * nx + x0 + VC2_FPGA_HALF_SLICES];
+                        memcpy(out + o + VC2_FPGA_DESC_LEN + n, s0 + a, b - a);
+                        n += b - a;
+                    }
+                    u.slice_bytes = (uint32_t)n;
+                    vc2_fpga_desc_write(out + o, &u);
+                    size_t un = (VC2_FPGA_DESC_LEN + n + VC2_FPGA_ALIGN - 1) & ~(size_t)(VC2_FPGA_ALIGN - 1);
+                    memset(out + o + VC2_FPGA_DESC_LEN + n, 0, un - VC2_FPGA_DESC_LEN - n);
+                    o += un;
+                }
+                free(at);
+                total = o;
+            } else {
+                vc2_fpga_desc_write(out, &d);
+                memcpy(out + VC2_FPGA_DESC_LEN, pl + p.slices_offset, sb);
+                memset(out + VC2_FPGA_DESC_LEN + sb, 0, total - VC2_FPGA_DESC_LEN - sb);
+            }
             t->seq_count = d.seq_count; t->new_seq = 0; t->last = p; t->have_pic = 1;
             *why = 0;
             return total;

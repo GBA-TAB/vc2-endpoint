@@ -205,7 +205,7 @@ The per-picture values travel with the picture, so no register write has to be t
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 4 | magic "VC2D" (the bytes 56 43 32 44) |
-| 4 | 1 | version, 0 |
+| 4 | 1 | version: 0, or 1 when bytes 56-59 carry the crop (below) |
 | 5 | 1 | descriptor length in 16-byte units, 4 |
 | 6 | 2 | flags: bit 0 NEW_SEQ (first picture, or anything below that is fixed per sequence changed: flush) |
 | 8 | 4 | picture number (from the stream) |
@@ -217,8 +217,19 @@ The per-picture values travel with the picture, so no register write has to be t
 | 32 | 16 | quantisation matrix: LL, then HL, LH, HH for levels 1..depth (13 used at depth 4), the rest 0 |
 | 48 | 4 | sequence count: +1 with every NEW_SEQ |
 | 52 | 4 | picture count: +1 with every picture the host sends |
-| 56 | 8 | reserved, 0 |
+| 56 | 2 + 2 | crop_x0, out_width (luma samples, multiples of 64; out_width 0 = the whole width). Version 0 writes 0 |
+| 60 | 4 | reserved, 0 |
 
+- **2160p as two column halves** (pmod-b3's decoder with a 2048-wide limit, CAPS bits 15:0; `vc2_fpga_tx.halves`,
+  `vc2fpga --halves`): a 3840x2160 picture with 30 slice columns goes as two units, slice columns 0-15 and 14-29,
+  each 2048 wide with slices_x 16, crop 0+1920 and 128+1920; NEW_SEQ only on the first half, the picture count +1
+  per half. The output is the full picture's columns 0-1919, then 1920-3839: the slice column of overlap on each
+  side absorbs the false edge at the seam (checked bit-exact against the full decode, and on the card 2026-12-01).
+- **Which version to send:** rm_uhd (VERSION 0x00020000) takes the crop in a version-0 descriptor and rejects
+  version 1 (sticky err_magic, needs a reset); hs8/hd2 reject any version but 0 the same way. Decoders that accept
+  version 1 set **VERSION bit 15** (agreed with pmod-b3 2026-12-01; VERSION bits 31:16 are the family, 1 = 1080p,
+  2 = 2160p halves; a new register isn't possible, the status block decodes only addr[4:2]). The host sends version
+  1 only when bit 15 is set, else version 0 (with the crop where the decoder has it): `vc2_fpga_desc_version()`.
 - **After the descriptor:** the slice bytes exactly as in the stream (from the first slice's prefix to the end of
   the picture), then zeros up to the next multiple of 16 bytes. The next descriptor follows directly.
 - **Fixed per sequence** (NEW_SEQ when one changes): width, height, chroma, bit depth, wavelet, depth, slices_x,
