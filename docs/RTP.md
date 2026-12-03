@@ -78,4 +78,26 @@ ST 2110-21 narrow model beyond spreading a picture's packets evenly over the fra
 - ST 2022-7 merge; forward error correction (section 5).
 - A sender that packetises while encoding (`--rc-rows 1` makes the encoder's budget row-wise; the encoder
   itself still works on whole frames).
-- Timestamps from a PTP media clock (the tools use the system clock) and RTP into the on-screen player.
+- RTP into the on-screen player.
+
+## Media clock (2026-11-30)
+
+`vc2send` and `vc2recv` take `--media-clock PATH` (or `MXL_MEDIA_CLOCK`): MXL's media clock record (layout
+`mxl/mediaclock.h` in the GBA-TAB/mxl fork, reader `lib/vc2_mclk.c`).
+- **Sender:** paces frames and packets on it and stamps each frame with its slot's media time, so pacing and
+  stamps can't drift apart (they would at any ppm between two clocks).
+- **Receiver:** prints the absolute latency from each frame's RTP time to its first packet and to its last
+  decoded line.
+- `--tai-minus-wire S` shifts the RTP time (37 while the plant's PTP wire numbers UTC).
+
+On a thin host the record comes from `ptp-clock-manager` (a PHC under ptp4l) or, receive-only, from a
+stream-locked publisher (Intercom `tools/thin-host/stream-clock.py`). Never send into the plant on a
+stream-locked record.
+
+Test (rasp-2, Pi 5, loopback, `scripts/mclk-sim.py` running the record 100 ppm fast against the system clock;
+live encode 1080p25 3 bpp, 2 threads, 500 frames):
+- 0 lost, 0 late;
+- RTP time to first packet 25.4 ms average (min 22.9, max 36.4: the first, cold frame);
+- RTP time to last line 65.3 ms (packets spread over the 40 ms period, then 0.4 ms of decode);
+- the minimum stays flat over 20 s, so no drift from the 100 ppm. The old first-frame-anchored spread read
+  15.3 ms, mostly the cold first frame.

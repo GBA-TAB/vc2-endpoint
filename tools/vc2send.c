@@ -9,8 +9,12 @@
 // PTP) are always refused.
 // --spread: the fraction of the frame period over which a frame's packets are sent (1 = constant rate).
 // --loss / --reorder: drop packets, or swap a packet with the next, at random (seeded, repeatable).
+// --media-clock PATH (or MXL_MEDIA_CLOCK): pace and stamp on MXL's media clock record (PTP time, e.g.
+// <domain>/.media-clock) instead of the system clock; --tai-minus-wire S shifts the RTP time (37 while the
+// plant's PTP wire numbers UTC). Never send into the plant on a stream-locked (receive-only) record.
 #define _GNU_SOURCE
 #include "../lib/vc2.h"
+#include "../lib/vc2_mclk.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sched.h>
@@ -21,9 +25,13 @@
 #include <time.h>
 #include <unistd.h>
 
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+// --media-clock: pacing and RTP timestamps both on the media clock record (PTP time), never the system clock
+static vc2_mclk *mc;
+static int wire_shift; // --tai-minus-wire: RTP = media time - this many s (37 while the plant's wire numbers UTC)
+static double now(void) { if (mc) return vc2_mclk_now_ns(mc) * 1e-9; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void sleep_until(double t)
 {
+    if (mc) { vc2_mclk_sleep_until(mc, (int64_t)(t * 1e9)); return; }
     struct timespec ts = { (time_t)t, (long)((t - (time_t)t) * 1e9) };
     clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, 0);
 }
@@ -101,6 +109,7 @@ static int send_live(const char *in, int w, int h, double bpp, int threads, int 
     clock_gettime(CLOCK_REALTIME, &rt);
     uint64_t t90 = (uint64_t)rt.tv_sec * 90000 + (uint64_t)rt.tv_nsec * 9 / 100000;
     double t0 = now() + 0.1, esum = 0, emax = 0, wait = 0;
+    if (mc) t90 = (uint64_t)((t0 - wire_shift) * 90000.0); // frame f is stamped with its slot's media time
     long late = 0;
     size_t bytes = 0;
     for (int f = 0; f < frames; f++) {
@@ -148,6 +157,7 @@ int main(int argc, char **argv)
 {
     int port = 5004, frames = 500, mtu = 1200, loss = 0, reorder = 0, sdp = 0, network = 0, pin = -1;
     int ew = 0, eh = 0, ethreads = 1, egpu = 0;
+    const char *mclk = getenv("MXL_MEDIA_CLOCK");
     double fps = 50, spread = 1, ebpp = 3;
     const char *in = 0, *dst = "127.0.0.1";
     for (int i = 1; i < argc; i++) {
@@ -163,6 +173,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--network")) network = 1;
         else if (!strcmp(a, "--cpu")) { pin = atoi(v); i++; }
         else if (!strcmp(a, "--sdp")) sdp = 1;
+        else if (!strcmp(a, "--media-clock")) { mclk = v; i++; }
+        else if (!strcmp(a, "--tai-minus-wire")) { wire_shift = atoi(v); i++; }
         else if (!strcmp(a, "--encode")) { if (sscanf(v, "%dx%d", &ew, &eh) != 2) ew = 0; i++; }
         else if (!strcmp(a, "--bpp")) { ebpp = atof(v); i++; }
         else if (!strcmp(a, "--threads")) { ethreads = atoi(v); i++; }
@@ -172,6 +184,10 @@ int main(int argc, char **argv)
     if (!in) { fprintf(stderr, "usage: vc2send [--dst A [--network]] [--port 5004] [--fps 50] [--frames N] [--mtu 1200] [--spread 1.0] [--loss permille] [--reorder permille] [--cpu N] [--sdp] file.vc2\n"
                                "       vc2send --encode WxH [--bpp 3] [--threads N] [--gpu cl] [options as above] file.yuv\n"); return 2; }
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (mclk && *mclk) {
+        if (!(mc = vc2_mclk_open(mclk))) return 2;
+        fprintf(stderr, "media clock %s: updated %.2f s ago, %s, wire shift %d s\n", mclk, vc2_mclk_age_s(mc), vc2_mclk_flags(mc) & 1 ? "locked" : "NOT locked", wire_shift);
+    }
     if (inet_pton(AF_INET, dst, &to.sin_addr) != 1) { fprintf(stderr, "--dst: not an IPv4 address\n"); return 2; }
     uint32_t ip = ntohl(to.sin_addr.s_addr);
     if (ip >> 28 == 14 || ip >> 28 == 15 || (ip & 0xff) == 255 || (ip & 0xff) == 0 || ip >> 8 == (172u << 16 | 30 << 8 | 3)) {
@@ -211,6 +227,7 @@ int main(int argc, char **argv)
     uint64_t t90 = (uint64_t)rt.tv_sec * 90000 + (uint64_t)rt.tv_nsec * 9 / 100000;
     srand(1);
     double t0 = now() + 0.05;
+    if (mc) t90 = (uint64_t)((t0 - wire_shift) * 90000.0); // frame f is stamped with its slot's media time
     long sent = 0, dropped = 0, swapped = 0;
     for (int f = 0; f < frames; f++) {
         nq = 0;
