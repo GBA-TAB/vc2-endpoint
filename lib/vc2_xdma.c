@@ -79,7 +79,7 @@ static int hw_reset(vc2x *x)
     for (;;) {
         uint32_t f;
         if (rd32(h->user, R_FLAGS, &f)) return -1;
-        if ((f & VC2X_IDLE) && !(f & VC2X_ERRORS)) return 0;
+        if ((f & VC2X_IDLE) && !(f & (VC2X_ERRORS | VC2X_C2H_DUMPED))) return 0;
         clock_gettime(CLOCK_MONOTONIC, &t);
         if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) > 1000000000L) { errno = ETIMEDOUT; return -1; }
         usleep(1000);
@@ -94,7 +94,15 @@ static int hw_send(vc2x *x, const void *buf, size_t len)
 
 static int hw_recv(vc2x *x, void *buf, size_t len)
 {
-    return xfer(((hw *)x->priv)->c2h, buf, len, VC2X_C2H_BASE, 0);
+    hw *h = x->priv;
+    if (xfer(h->c2h, buf, len, VC2X_C2H_BASE, 0)) return -1;
+    // fail-fast C2H (pmod-b3, rm_uhd3 and later): a read on a stopped decoder ends at once with zeros, which come
+    // back as a normal transfer; only the sticky flag tells them apart. Older RMs read bit 6 as 0 (their reads wait
+    // for the xdma driver's 10 s timeout instead: libxdma loses an SLVERR on a transfer's first descriptor).
+    uint32_t f;
+    if (rd32(h->user, R_FLAGS, &f)) return -1;
+    if (f & VC2X_C2H_DUMPED) { errno = EIO; return -1; }
+    return 0;
 }
 
 static void hw_close(vc2x *x)
